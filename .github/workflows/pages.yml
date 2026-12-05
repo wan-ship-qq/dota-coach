@@ -2,10 +2,12 @@ name: Publish Dota AI Coach
 on:
   push:
     branches: [main]
-    paths: ['site.sha256']
+    paths: ['site.sha256', 'seed.sha256', 'collector.zip', '.github/workflows/pages.yml']
+  schedule:
+    - cron: '17 */6 * * *'
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 concurrency:
@@ -14,17 +16,49 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 55
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Verify and unpack public site
         run: |
           sha256sum --strict -c site.sha256
           mkdir public
           awk '{print $2}' site.sha256 | xargs cat | tar -xz -C public
           test -f public/index.html
+      - name: Restore verified collector and historical observations
+        run: |
+          sha256sum --strict -c seed.sha256
+          unzip -q collector.zip -d collector
+          awk '{print $2}' seed.sha256 | xargs cat | tar -xJ -C collector
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: collector/go.mod
+          cache-dependency-path: collector/go.sum
+      - name: Build the Manta replay parser
+        working-directory: collector
+        run: |
+          go mod download
+          go mod verify
+          mkdir -p bin
+          go build -mod=readonly -o bin/extract ./cmd/extract
+      - name: Collect new matches and rebuild study data
+        run: python3 -u collector/scripts/refresh_matches.py --store match-data --site public
+      - name: Save verified incremental observations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- match-data
+          if ! git diff --cached --quiet; then
+            git commit -m "Refresh public match observations"
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin HEAD:main
+          fi
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
