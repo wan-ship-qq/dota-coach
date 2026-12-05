@@ -1,0 +1,33 @@
+name: Publish Dota AI Coach
+on:
+  push:
+    branches: [main]
+    paths: ['site.part-*', 'site.sha256']
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and unpack public site
+        run: |
+          sha256sum --strict -c site.sha256
+          mkdir public
+          awk '{print $2}' site.sha256 | xargs cat | tar -xz -C public
+          test -f public/index.html
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+      - id: deployment
+        uses: actions/deploy-pages@v4
