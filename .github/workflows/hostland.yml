@@ -1,0 +1,72 @@
+name: Package Dotrona for Hostland
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/hostland.yml']
+  workflow_dispatch:
+  workflow_run:
+    workflows: ['Publish Dota AI Coach']
+    types: [completed]
+    branches: [main]
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: dotrona-hostland
+  cancel-in-progress: false
+jobs:
+  package:
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: dotrona-hostland
+    steps:
+      - name: Fetch only the last successful public Pages artifact
+        run: |
+          set -euo pipefail
+          run=$(gh run list --workflow pages.yml --branch main --status success --limit 10 \
+            --json databaseId,event --jq '[.[] | select(.event=="push" or .event=="schedule" or .event=="workflow_dispatch")][0].databaseId')
+          [[ "$run" =~ ^[0-9]+$ ]]
+          echo "RUN=$run" >> "$GITHUB_ENV"
+          gh api "repos/$GH_REPO/actions/runs/$run/artifacts" > artifacts.json
+          item=$(jq -ce '[.artifacts[] | select(.name=="github-pages" and (.expired|not))] | if length==1 then .[0] else error("Expected one Pages artifact") end' artifacts.json)
+          id=$(jq -r .id <<< "$item")
+          digest=$(jq -r .digest <<< "$item")
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > pages.zip
+          echo "${digest#sha256:}  pages.zip" | sha256sum --strict -c -
+          unzip -p pages.zip artifact.tar > site.tar
+      - name: Package static files without executing downloaded code
+        run: |
+          python3 - <<'PY'
+          import os, re, tarfile, zipfile, json, hashlib, pathlib
+          run = int(os.environ['RUN'])
+          name = 'site-%d.zip' % (run % 2)
+          seen = set()
+          with tarfile.open('site.tar', 'r:') as tar, zipfile.ZipFile(name, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=2) as z:
+              for entry in tar:
+                  f = entry.name.removeprefix('./')
+                  if entry.isdir() or f in ('.nojekyll','CNAME'):
+                      continue
+                  if not entry.isfile() or not re.fullmatch(r'(?:[\w-]+/)*[\w-][\w.+-]*', f, re.ASCII) or f in seen:
+                      raise ValueError(f)
+                  if f not in ('runtime/LICENSE','analytics.py') and not re.search(r'\.(?:css|html|js|json|zip|gz|jpg|ico|png|woff2|svg|txt|xml|md|wasm|webmanifest)$', f):
+                      raise ValueError(f)
+                  seen.add(f)
+                  z.writestr(f, tar.extractfile(entry).read())
+          assert {'index.html','mix.html','heroes.html','map.html','personal.html','data/heroes.json','personal-pro/catalog.json','personal.wasm.gz'} <= seen
+          with open(name,'rb') as f:
+              sha = hashlib.file_digest(f, 'sha256').hexdigest()
+          report = dict(run=run, sha256=sha, size=os.stat(name).st_size, files=len(seen))
+          pathlib.Path('current.json').write_text(json.dumps(report))
+          print(report)
+          PY
+      - name: Publish archive first and switch the manifest last
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --target main --prerelease --latest=false --title "Dotrona static mirror" --notes "Public site files for Hostland. Managed by GitHub Actions."
+          gh release upload "$TAG" "site-$((RUN % 2)).zip" --clobber
+          gh release upload "$TAG" current.json --clobber
